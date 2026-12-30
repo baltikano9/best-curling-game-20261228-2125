@@ -1,79 +1,124 @@
-// The screenshot scenes behind ?shot=start|play|end. Each one plays the real rules forward from a
-// fresh world for a fixed number of steps, steered by a simple autopilot (look ahead each way the
-// paddle could move, keep clear of blocks, chase the lowest coin when that is safe), so the frame
-// is what a short game really looks like and the same seed always gives the same frame.
-import { FIELD, PLAYER, STEP } from './config.js';
-import { EVENT_OVER, KIND_BLOCK } from './world.js';
-import { SCREEN_OVER, SCREEN_PLAY, SCREEN_TITLE } from './render.js';
+// Screenshot staging: ?shot=cover|aim|sweep|score builds a fixed, good-looking mid-game scene.
+// game.js freezes the simulation afterwards and sets window.__shotReady once frames are drawn.
+import { SHEET, STONE_R, TEAMS } from './config.js';
+import { makeStone, launchStone } from './physics.js';
+import { addBrushTrail } from './render-sheet.js';
+import { sweeperPose } from './render-stones.js';
 
-const START_SECONDS = 5;
-const PLAY_SECONDS = 26;
-const END_LIMIT_SECONDS = 600;
-/**
- * How far ahead, in seconds, the autopilot checks each way it could move: the play scene's pilot
- * looks well ahead and keeps all its lives; the end scene's looks only a moment ahead, so it is
- * caught out once the blocks speed up, as a hurried player is.
- */
-const HORIZON_PLAY = 0.7;
-const HORIZON_END = 0.25;
-const SAMPLE = 1 / 30;
-const DIRECTIONS = [0, -1, 1];
-/** Extra room, each side, it keeps between the paddle and a block. */
-const MARGIN = 10;
+const CX = SHEET.cx;
 
-/** Seconds until moving in `direction` (-1, 0, 1) runs the paddle into a block; Infinity when it never does. */
-function timeToHit(state, direction, horizon) {
-  const player = state.player;
-  for (let t = SAMPLE; t <= horizon; t += SAMPLE) {
-    const x = Math.min(FIELD.width - player.width, Math.max(0, player.x + direction * PLAYER.speed * t));
-    for (let index = 0; index < state.items.length; index += 1) {
-      const item = state.items[index];
-      if (!item.active || item.kind !== KIND_BLOCK) continue;
-      const y = item.y + item.speed * t;
-      if (y + item.height > player.y && y < player.y + player.height && item.x < x + player.width + MARGIN && item.x + item.width > x - MARGIN) return t;
-    }
-  }
-  return Infinity;
+function put(state, team, x, y, extra = {}) {
+  const s = makeStone(team, x, y);
+  s.ang = state.rng.range(0, 6.28);
+  s.turn = state.rng.next() < 0.5 ? 1 : -1;
+  Object.assign(s, extra);
+  state.stones.push(s);
+  return s;
 }
 
-/** Of the safe ways to move, the one toward the lowest coin (or the centre); else the one that is hit last. */
-function autopilot(state, horizon) {
-  const player = state.player;
-  let coin = null;
-  for (let index = 0; index < state.items.length; index += 1) {
-    const item = state.items[index];
-    if (item.active && item.kind !== KIND_BLOCK && (coin === null || item.y > coin.y)) coin = item;
-  }
-  const target = coin === null ? FIELD.width / 2 : coin.x + coin.width / 2;
-  const centre = player.x + player.width / 2;
-  const wanted = target > centre + 8 ? 1 : target < centre - 8 ? -1 : 0;
-  let best = wanted;
-  let bestTime = timeToHit(state, wanted, horizon);
-  for (let index = 0; index < DIRECTIONS.length && bestTime !== Infinity; index += 1) {
-    const time = timeToHit(state, DIRECTIONS[index], horizon);
-    if (time > bestTime) {
-      bestTime = time;
-      best = DIRECTIONS[index];
+// Nudge stones apart so no two overlap in a staged scene.
+function relax(stones) {
+  for (let k = 0; k < 30; k++) {
+    for (let i = 0; i < stones.length; i++) {
+      for (let j = i + 1; j < stones.length; j++) {
+        const a = stones[i], b = stones[j];
+        const dx = b.x - a.x, dy = b.y - a.y, d = Math.hypot(dx, dy) || 0.01;
+        if (d < STONE_R * 2 + 1) {
+          const push = (STONE_R * 2 + 1 - d) / 2;
+          a.x -= (dx / d) * push; a.y -= (dy / d) * push; b.x += (dx / d) * push; b.y += (dy / d) * push;
+        }
+      }
     }
   }
-  return best;
 }
 
-/**
- * Set `world` to the named scene (start, play or end; any other name is start) and return the
- * screen to draw over it and the best score to show.
- */
-export function stageShot(name, world) {
-  world.reset();
-  if (name !== 'play' && name !== 'end') {
-    for (let index = 0; index < START_SECONDS / STEP; index += 1) world.step(STEP, 0, true);
-    return { screen: SCREEN_TITLE, best: 0 };
+function match(ends, endIdx, scores, hammer, left, thrown) {
+  return { ends, endIdx, scores: scores.map(([red, teal]) => ({ red, teal })), hammer, left, thrown, finished: false };
+}
+
+// A sweeping team's brush marks from `fromY` down to the stone, with the zig-zag of two brushes.
+function layTrail(state, path, fromY, toY, speed) {
+  let heads = null;
+  let t = state.time - 0.4;
+  for (let y = fromY; y >= toY; y -= 2) {
+    const pos = path(y);
+    t += 2 / speed;
+    heads = addBrushTrail(state.trails, heads, sweeperPose(pos, t, true), state.time - (y - toY) * 0.0006);
   }
-  const limit = name === 'end' ? END_LIMIT_SECONDS : PLAY_SECONDS;
-  const horizon = name === 'end' ? HORIZON_END : HORIZON_PLAY;
-  for (let index = 0; index < limit / STEP; index += 1) {
-    if (world.step(STEP, autopilot(world.state, horizon), false) & EVENT_OVER) break;
-  }
-  const over = world.state.lives === 0;
-  return { screen: over ? SCREEN_OVER : SCREEN_PLAY, best: world.state.score };
+}
+
+function slidingStone(state, team, x, y, vy, turn) {
+  const s = put(state, team, x, y, { turn, delivered: true });
+  launchStone(s, 0, 0);
+  s.vx = -3 * turn; s.vy = -vy;
+  state.active = s;
+  state.phase = 'slide'; state.turnTeam = team;
+  state.sweepDraw = true; state.sweep.eff = 0.9; state.slideTime = 3;
+  return s;
+}
+
+const stage = {
+  cover(state) {
+    state.match = match(8, 4, [[1, 0], [0, 2], [2, 0], [0, 1]], 'red', { red: 3, teal: 3 }, 10);
+    put(state, 'teal', 447, 177); put(state, 'teal', 402, 214); put(state, 'teal', 506, 133); put(state, 'teal', 424, 380);
+    put(state, 'red', 480, 208); put(state, 'red', 392, 150); put(state, 'red', 470, 402);
+    const s = slidingStone(state, 'red', 428, 478, 118, 1);
+    relax(state.stones);
+    const path = (y) => ({ x: 440 - 12 * ((720 - y) / 250) ** 2, y });
+    layTrail(state, path, 640, 478, 118);
+    state.shotType = 'draw';
+    void s;
+  },
+
+  aim(state) {
+    state.match = match(8, 2, [[0, 1], [2, 0]], 'teal', { red: 5, teal: 5 }, 6);
+    state.phase = 'aim'; state.turnTeam = 'red';
+    put(state, 'teal', 440, 372); put(state, 'teal', 421, 168); put(state, 'teal', 500, 214);
+    put(state, 'red', 468, 196); put(state, 'red', 397, 232); put(state, 'red', 470, 405);
+    relax(state.stones);
+    state.shotType = 'draw'; state.turn = -1;
+    state.broom = { x: 428, y: 190 };
+    state.meter = { charging: true, value: 0.41, dir: 1, show: true };
+  },
+
+  sweep(state) {
+    state.match = match(8, 5, [[1, 0], [0, 2], [2, 0], [0, 1], [1, 0]], 'red', { red: 3, teal: 3 }, 10);
+    put(state, 'red', 440, 186); put(state, 'red', 410, 150); put(state, 'red', 472, 236);
+    put(state, 'teal', 458, 205); put(state, 'teal', 421, 218); put(state, 'teal', 396, 190); put(state, 'teal', 485, 160);
+    put(state, 'red', 407, 370); put(state, 'red', 478, 386);
+    const s = slidingStone(state, 'teal', 443, 408, 100, -1);
+    relax(state.stones);
+    s.x = 443; s.y = 408;
+    const path = (y) => ({ x: 458 - 15 * ((720 - y) / 312) ** 2, y });
+    layTrail(state, path, 640, 408, 100);
+    state.aiPlan = { kind: 'draw', label: 'Draw', why: 'Draw behind the guard', target: { x: 440, y: 190 }, turn: -1 };
+  },
+
+  score(state) {
+    state.match = match(8, 5, [[1, 0], [0, 2], [2, 0], [0, 1], [1, 0], [3, 0]], 'red', { red: 0, teal: 0 }, 16);
+    state.phase = 'endscore'; state.turnTeam = 'red';
+    const counting = [
+      put(state, 'red', 441, 177), put(state, 'red', 466, 199), put(state, 'red', 416, 203),
+    ];
+    put(state, 'teal', 482, 152); put(state, 'teal', 505, 252); put(state, 'teal', 392, 238);
+    put(state, 'red', 392, 140); put(state, 'red', 440, 388); put(state, 'teal', 478, 396);
+    put(state, 'teal', 440, 262); put(state, 'red', 470, 118);
+    relax(state.stones);
+    state.counting = counting.map((s) => s.id);
+    state.endResult = { team: 'red', points: 3, counting: state.counting };
+    state.banner = { text: 'Red scores 3', sub: 'Lantern Red · hammer goes to Teal', color: TEAMS.red.light, t: state.time - 3 };
+    state.shotType = 'draw';
+    // brush trails that persist through the end (same strength as the live ones)
+    let h = null;
+    for (let y = 640; y > 200; y -= 3) h = addBrushTrail(state.trails, h, sweeperPose({ x: 445 + Math.sin(y / 70) * 8, y }, y * 0.08, true), state.time - 3);
+  },
+};
+
+export function stageShot(state, name) {
+  const fn = stage[name];
+  state.scene = 'play';
+  state.time = 12.3;
+  state.stones = []; state.trails = [];
+  state.settings.ends = 8;
+  (fn || stage.cover)(state);
 }
